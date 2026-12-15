@@ -31,7 +31,7 @@ internal sealed unsafe class WindowManager
     private bool _rulesNeedProcessName; // resolving one costs a syscall; skipped unless some rule reads it
     private List<Monitor> _monitors = [];
     private int _lastReportedMonitorCount = -1; // see RefreshMonitors: keeps its log to once per change
-    private bool _suppressMonitorFollow; // see OnWindowDestroyed/OnForegroundChanged
+    private long _monitorFollowSuppressedUntil; // see SuppressMonitorFollow
 
     private HWND _dragHandle;
     private RECT _dragStartRect;
@@ -647,7 +647,10 @@ internal sealed unsafe class WindowManager
                 MarkHiddenByApp(window);
             Arrange();
             if (window.IsHiddenByApp && hwnd == FocusedHandle)
+            {
+                SuppressMonitorFollow(); // the focus target vanished, same as a close
                 FocusSomethingOnCurrentMonitor();
+            }
         }
     }
 
@@ -655,11 +658,10 @@ internal sealed unsafe class WindowManager
     {
         // Closing the currently-focused window makes Windows immediately hand foreground to some
         // other window -- often on a different monitor (e.g. the last-used one) -- which would
-        // otherwise drag selmon along via OnForegroundChanged below. dwm never moves selmon just
-        // because the last window on it closed, so suppress exactly that one follow-up jump.
+        // otherwise drag selmon along via OnForegroundChanged below.
         bool wasFocused = hwnd == FocusedHandle;
         if (wasFocused)
-            _suppressMonitorFollow = true;
+            SuppressMonitorFollow();
 
         _hiddenByWtile.Remove(hwnd);
         _expectedHideEvents.Remove(hwnd);
@@ -722,6 +724,7 @@ internal sealed unsafe class WindowManager
             ManagedWindow? picked = Find(hwnd);
             if (picked is null || !IsVisibleOn(picked, CurrentMonitor, CurrentMonitorIndex))
             {
+                SuppressMonitorFollow(); // Windows' pick beat the destroy event here; guard anyway
                 if (PInvoke.IsWindow(previous.Handle))
                     FocusSomethingOnCurrentMonitor();
                 else
@@ -737,7 +740,6 @@ internal sealed unsafe class WindowManager
         // "Program Manager".
         if (hwnd == PInvoke.GetShellWindow())
         {
-            _suppressMonitorFollow = false; // this was the one follow-up event; don't leak it to the next
             FocusedHandle = HWND.Null;
             FocusedTitle = "";
             Changed?.Invoke();
@@ -757,15 +759,15 @@ internal sealed unsafe class WindowManager
         FocusedTitle = WindowInspector.GetWindowText(hwnd);
 
         // dwm's selmon follows focus: hotkey commands should target whichever monitor the
-        // window you just focused is actually on -- except right after OnWindowDestroyed closed
-        // the previously-focused window, where this foreground change is just Windows picking
-        // *something* to focus next rather than real user intent to switch monitors.
+        // window you just focused is actually on -- except while a vanished focus target is still
+        // being replaced, where this foreground change is just Windows (or us) picking *something*
+        // to focus next rather than real user intent to switch monitors (see
+        // SuppressMonitorFollow). Deliberately not consumed here: the guard runs on a deadline, so
+        // every event in that burst is covered, not just the first.
         ManagedWindow? window = Find(hwnd);
         if (window is not null)
         {
-            if (_suppressMonitorFollow)
-                _suppressMonitorFollow = false;
-            else
+            if (!MonitorFollowSuppressed)
                 CurrentMonitorIndex = window.MonitorIndex;
 
             // dwm's per-tag "sel": remember this as the tag's own last-focused window regardless
@@ -928,7 +930,11 @@ internal sealed unsafe class WindowManager
         WindowInspector.ForceSetForegroundWindow(visible[nextIndex].Handle);
     }
 
-    /// <summary>dwm's zoom: master swaps with the next window; anything else becomes the new master.</summary>
+    /// <summary>dwm's zoom: master swaps with the next window; anything else becomes the new
+    /// master. Focus always ends up on whichever window took the master slot: promoting the
+    /// focused window keeps focus on it (it *is* the new master), and swapping away from master
+    /// hands focus to the window that replaced it rather than chasing the old master down into
+    /// the stack -- so mod+x reads as "focus the master" either way, like bug.n/MangoWM.</summary>
     public void SwapMaster()
     {
         ManagedWindow? focused = Find(FocusedHandle);
@@ -947,6 +953,11 @@ internal sealed unsafe class WindowManager
         (_windows[i], _windows[j]) = (_windows[j], _windows[i]);
 
         Arrange();
+
+        // After the swap `target` is tiled[0]. Focus it last, after Arrange() has moved the
+        // rectangles: Arrange preserves z-order (SWP_NOZORDER), so the focus change is also what
+        // raises the new master in the layouts that overlap windows (monocle/deck).
+        WindowInspector.ForceSetForegroundWindow(target.Handle);
     }
 
     /// <summary>bug.n's shuffleWindow: swaps the focused window with its immediate neighbor in
@@ -1121,6 +1132,28 @@ internal sealed unsafe class WindowManager
         _windows.FindAll(w => IsVisibleOn(w, CurrentMonitor, CurrentMonitorIndex) && !w.IsMinimized
             && !WindowInspector.IsCloaked(w.Handle) && WindowInspector.IsWindowVisible(w.Handle));
 
+    /// <summary>How long after a focus target vanishes we keep refusing to let selmon follow a
+    /// foreground change (see <see cref="SuppressMonitorFollow"/>). Long enough to cover the whole
+    /// burst of events one close produces, short enough that it's over before a human can close a
+    /// window and deliberately click on another monitor.</summary>
+    private const int MonitorFollowSuppressionMs = 600;
+
+    /// <summary>Stops the next burst of foreground changes from dragging selmon to another
+    /// monitor. Closing/hiding the focused window -- or viewing a tag that has nothing on it --
+    /// makes Windows hand foreground to some other window, routinely the last-used one on
+    /// *another* monitor, and we answer by focusing this monitor's stack or the desktop; neither
+    /// is the user asking to switch monitors, and dwm never moves selmon just because the last
+    /// window on it went away. A deadline rather than dwm's "skip exactly one event": one close
+    /// can produce several foreground changes (our own desktop focus, the shell's pick, the app's
+    /// teardown), and consuming the guard on the first of them let a later one yank selmon to the
+    /// other monitor anyway -- exactly the jump it exists to prevent. Explicit monitor switches
+    /// (focus-monitor, a bar click, move-window-to-monitor, dropping a window across monitors)
+    /// set CurrentMonitorIndex directly and are never affected.</summary>
+    private void SuppressMonitorFollow() =>
+        _monitorFollowSuppressedUntil = Environment.TickCount64 + MonitorFollowSuppressionMs;
+
+    private bool MonitorFollowSuppressed => Environment.TickCount64 < _monitorFollowSuppressedUntil;
+
     /// <summary>dwm's focus(NULL): the focused window was just hidden, so pick its replacement
     /// ourselves -- hiding a foreign foreground window doesn't reliably make Windows focus
     /// anything else, which left FocusedHandle stuck on an invisible window. Prefers the tag's
@@ -1142,6 +1175,9 @@ internal sealed unsafe class WindowManager
             return;
         }
 
+        // Nothing focusable left here. This is where Windows is most likely to go looking on
+        // another monitor, so hold selmon put until the dust settles.
+        SuppressMonitorFollow();
         FocusedHandle = HWND.Null;
         FocusedTitle = "";
         HWND desktop = PInvoke.GetShellWindow();
